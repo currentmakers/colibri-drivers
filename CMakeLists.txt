@@ -19,6 +19,16 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     # -frwpi; ld.lld then rejects the resulting R_ARM_SBREL32 relocations inside .debug_info.
     # Line-tables-only debug info avoids that while still letting objdump map addresses to source.
     set(DEBUG_LINE_FLAGS "-gline-tables-only")
+    # ld.lld is required: it resolves -frwpi's R_ARM_SBREL32 relocations
+    # relative to the RW segment. Without it clang falls back to GNU ld, which
+    # resolves them to absolute addresses (0x2000xxxx from module.ld), so every
+    # access to a driver's static data lands at R9 + 0x2000xxxx -- peripheral
+    # space on the host -- and the driver faults (found 2026-12-03 on MCU6).
+    find_program(LD_LLD ld.lld)
+    if(NOT LD_LLD)
+        message(FATAL_ERROR "ld.lld not found: install lld (Debian: apt install lld)")
+    endif()
+    set(PORTABLE_PIC_LINK_FLAGS "-fuse-ld=lld")
 else()
     set(PORTABLE_PIC_FLAGS "-fPIC -msingle-pic-base -mpic-register=r9 -mno-pic-data-is-text-relative")
     set(CROSS_COMPILE_FLAGS "")
@@ -40,6 +50,7 @@ macro(add_colibri_driver DRIVER_NAME SOURCE_FILE MODEL_NAME MODEL_ID MODEL_REVIS
     target_compile_options(${DRIVER_NAME} PRIVATE ${DEBUG_LINE_FLAGS})
 
     target_link_options(${DRIVER_NAME} PRIVATE
+            ${PORTABLE_PIC_LINK_FLAGS}
             "-nostdlib"
             "-static"
             "-T${CMAKE_SOURCE_DIR}/module.ld"
@@ -117,5 +128,6 @@ add_colibri_driver(io_dio1 io_dio1/dio1.c "Colibri DIO1" 5 A)
 add_colibri_driver(io_pid1 io_pid1/pid1.c "Colibri PID1" 9 A)
 add_colibri_driver(io_ssr io_ssr/ssr.c "Colibri SSR" 13 A)
 add_colibri_driver(io_aqv io_aqv/aqv.c "Colibri AQV" 3 C)
+add_colibri_driver(io_fet io_fet/fet.c "Colibri FET" 8 B)
 add_colibri_driver(io_broken io_broken/broken.c "<empty>" 0 ZZZZ)
 add_colibri_driver(io_empty io_empty/empty.c "<empty>" 0 ZZZZ)
