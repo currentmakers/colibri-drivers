@@ -2,6 +2,7 @@
 """Build a Colibri IO EEPROM image."""
 
 import argparse
+import json
 import struct
 import sys
 
@@ -20,10 +21,13 @@ OFF_PRODUCT_LINK_LEN = 0x0034
 OFF_DOC_LINK_PTR     = 0x0038
 OFF_DOC_LINK_LEN     = 0x003C
 OFF_CODE_PIC_LEN     = 0x0040
+OFF_DESCRIPTOR_PTR   = 0x0044
+OFF_DESCRIPTOR_LEN   = 0x0048
 OFF_TEXT_AREA        = 0x0200
 OFF_PIC_ARM          = 0x4000
 
-TEXT_AREA_SIZE = 2048
+TEXT_AREA_SIZE = 3584
+DESCRIPTOR_MAX = 3072  # what the host reads (colibri-sdk/module-descriptor.md)
 PIC_ARM_SIZE   = 8192
 EEPROM_SIZE    = 0x6000  # 24576 bytes, full layout
 
@@ -56,7 +60,31 @@ def next_serial(model: str) -> int:
     return serial
 
 
-def build_eeprom(model, vendor_model_id, vendor_revision, vendor, serial_number, pic_code):
+CHANNEL_MEMBERS = ("id", "direction", "type", "count", "unit", "min", "max", "description", "event")
+PICTURE_MEMBERS = ("url", "rotation", "crop")
+
+
+def build_descriptor(module_json_path: str) -> bytes:
+    """The module descriptor (colibri-sdk/module-descriptor.md) from the Colibri
+    emulator's module.json: what the host uses, minified, without a NUL."""
+    with open(module_json_path, encoding="utf-8") as f:
+        m = json.load(f)
+    d = {"type": m["type"]}
+    if "description" in m:
+        d["description"] = m["description"]
+    d["channels"] = [{k: c[k] for k in CHANNEL_MEMBERS if k in c} for c in m.get("channels", [])]
+    picture = {k: m["render"][k] for k in PICTURE_MEMBERS if k in m.get("render", {})}
+    if "url" in picture:
+        d["picture"] = picture
+    if "positions" in m:
+        d["positions"] = m["positions"]
+    blob = json.dumps(d, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    if len(blob) > DESCRIPTOR_MAX:
+        raise ValueError(f"descriptor {len(blob)} bytes exceeds {DESCRIPTOR_MAX}")
+    return blob
+
+
+def build_eeprom(model, vendor_model_id, vendor_revision, vendor, serial_number, pic_code, descriptor=b""):
     model_url = f"https://currentmakers.com/products/colibri/{slug(model)}"
     doc_url   = f"https://currentmakers.com/docs/colibri/{slug(model)}"
 
@@ -74,7 +102,9 @@ def build_eeprom(model, vendor_model_id, vendor_revision, vendor, serial_number,
     product_link_ptr = vendor_model_ptr + len(model_b)
     doc_link_ptr     = product_link_ptr + len(murl_b)
 
-    text_blob = vendor_b + model_b + murl_b + durl_b
+    descriptor_ptr   = doc_link_ptr + len(durl_b)
+
+    text_blob = vendor_b + model_b + murl_b + durl_b + descriptor
     if len(text_blob) > TEXT_AREA_SIZE:
         raise ValueError(f"text area overflow: {len(text_blob)} > {TEXT_AREA_SIZE}")
 
@@ -101,6 +131,9 @@ def build_eeprom(model, vendor_model_id, vendor_revision, vendor, serial_number,
 
     put_u32(OFF_CODE_PIC_LEN,     len(pic_code))
 
+    put_u32(OFF_DESCRIPTOR_PTR,   descriptor_ptr if descriptor else 0)
+    put_u32(OFF_DESCRIPTOR_LEN,   len(descriptor))
+
     eeprom[OFF_TEXT_AREA:OFF_TEXT_AREA + len(text_blob)] = text_blob
     eeprom[OFF_PIC_ARM:OFF_PIC_ARM + len(pic_code)]      = pic_code
 
@@ -121,21 +154,36 @@ def revision(x: str) -> int:
 
 def main():
     p = argparse.ArgumentParser(description="Build a Colibri IO EEPROM image.")
-    p.add_argument("--model", required=True,
+    p.add_argument("--model",
                    help="Model name, e.g. 'Colibri AIC'")
-    p.add_argument("--vendor-model-id", required=True, type=auto_int,
+    p.add_argument("--vendor-model-id", type=auto_int,
                    help="Vendor model id (e.g. 0x0001)")
-    p.add_argument("--vendor-revision", required=True, type=revision,
+    p.add_argument("--vendor-revision", type=revision,
                    help="Vendor revision, 1-4 characters (e.g. 'A' or '1b')")
     p.add_argument("--serial", type=auto_int, default=None,
                    help="Serial number; if omitted, use/increment the per-model .serial file")
     p.add_argument("--vendor", default="CurrentMakers",
                    help="Vendor name (default: CurrentMakers)")
-    p.add_argument("--pic", required=True, metavar="FILE",
-                   help="Path to the PIC ARM code .bin file")
+    p.add_argument("--pic", metavar="FILE",
+                   help="Path to the PIC ARM code .bin file (required unless --descriptor-only)")
+    p.add_argument("--descriptor", metavar="FILE",
+                   help="The module's module.json (Colibri emulator format); its descriptor goes into the EEPROM")
+    p.add_argument("--descriptor-only", action="store_true",
+                   help="Write only the descriptor bytes (to add one to a programmed module's EEPROM)")
     p.add_argument("-o", "--output", default="",
                    help="Output .bin file (default: <pic-filename>.eeprom, '-' for stdout)")
     args = p.parse_args()
+
+    descriptor = build_descriptor(args.descriptor) if args.descriptor else b""
+    if args.descriptor_only:
+        if not args.descriptor or not args.output:
+            p.error("--descriptor-only needs --descriptor and -o")
+        out = sys.stdout.buffer if args.output == "-" else open(args.output, "wb")
+        out.write(descriptor)
+        return
+    for name in ("model", "vendor_model_id", "vendor_revision", "pic"):
+        if getattr(args, name) is None:
+            p.error(f"--{name.replace('_', '-')} is required")
 
     with open(args.pic, "rb") as f:
         pic_code = f.read()
@@ -149,6 +197,7 @@ def main():
         vendor=args.vendor,
         serial_number=serial_number,
         pic_code=pic_code,
+        descriptor=descriptor,
     )
 
     if args.output == "-":

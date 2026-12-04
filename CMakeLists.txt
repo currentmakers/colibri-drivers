@@ -38,11 +38,23 @@ endif()
 # We strictly enforce no -g here
 set(CMAKE_C_FLAGS "${COMMON_ARM_FLAGS} ${PORTABLE_PIC_FLAGS} -O2")
 
+# The module descriptors (colibri-sdk/module-descriptor.md) are made from the
+# Colibri emulator's module.json files, so the emulator and the modules
+# describe the same channels.
+set(COLIBRI_MODULE_DATA "${CMAKE_SOURCE_DIR}/../hakkas/emulators/colibri/data/modules"
+    CACHE PATH "The Colibri emulator's module descriptors (one directory per module type)")
+
 # ==========================================
 # Centralized Build Macro
 # ==========================================
+# An optional sixth argument is the module type, whose
+# ${COLIBRI_MODULE_DATA}/<type>/module.json gives the EEPROM's descriptor.
 macro(add_colibri_driver DRIVER_NAME SOURCE_FILE MODEL_NAME MODEL_ID MODEL_REVISION)
     add_executable(${DRIVER_NAME} ${SOURCE_FILE})
+    set(_descriptor_arg "")
+    if(${ARGC} GREATER 5)
+        set(_descriptor_arg "--descriptor=${COLIBRI_MODULE_DATA}/${ARGV5}/module.json")
+    endif()
 
     # Emit DWARF line-table debug info so the final .lst listing can show the originating source
     # lines. This only adds non-allocated .debug_* sections to the ELF; objcopy -O binary (used
@@ -111,7 +123,7 @@ macro(add_colibri_driver DRIVER_NAME SOURCE_FILE MODEL_NAME MODEL_ID MODEL_REVIS
 
     # Create eeprom images
     add_custom_command(TARGET ${DRIVER_NAME} POST_BUILD
-            COMMAND sh -c "python3 ../manufacturing.py --model='${MODEL_NAME}' --vendor-model-id=${MODEL_ID} --vendor-revision=${MODEL_REVISION} --pic ${DRIVER_NAME}.bin"
+            COMMAND sh -c "python3 ../manufacturing.py --model='${MODEL_NAME}' --vendor-model-id=${MODEL_ID} --vendor-revision=${MODEL_REVISION} ${_descriptor_arg} --pic ${DRIVER_NAME}.bin"
             VERBATIM
             COMMENT "Generating EEPROM image file ${SOURCE_FILE}.eeprom"
     )
@@ -121,13 +133,13 @@ endmacro()
 # Register your Drivers here
 # ==========================================
 
-add_colibri_driver(carrier carrier/carrier.c "Colibri 8" 1025 A)
-add_colibri_driver(io_aic io_aic/aic.c "Colibri AIC" 2 A)
-add_colibri_driver(io_aiv io_aiv/aiv.c "Colibri AIV" 1 A)
-add_colibri_driver(io_dio1 io_dio1/dio1.c "Colibri DIO1" 5 A)
-add_colibri_driver(io_pid1 io_pid1/pid1.c "Colibri PID1" 9 A)
-add_colibri_driver(io_ssr io_ssr/ssr.c "Colibri SSR" 13 A)
-add_colibri_driver(io_aqv io_aqv/aqv.c "Colibri AQV" 3 C)
-add_colibri_driver(io_fet io_fet/fet.c "Colibri FET" 8 B)
+add_colibri_driver(carrier carrier/carrier.c "Colibri 8" 1025 A carrier)
+add_colibri_driver(io_aic io_aic/aic.c "Colibri AIC" 2 A colibri_aic)
+add_colibri_driver(io_aiv io_aiv/aiv.c "Colibri AIV" 1 A colibri_aiv)
+add_colibri_driver(io_dio1 io_dio1/dio1.c "Colibri DIO1" 5 A colibri_dio1)
+add_colibri_driver(io_pid1 io_pid1/pid1.c "Colibri PID1" 9 A colibri_pid1)
+add_colibri_driver(io_ssr io_ssr/ssr.c "Colibri SSR" 13 A colibri_ssr)
+add_colibri_driver(io_aqv io_aqv/aqv.c "Colibri AQV" 3 C colibri_aqv)
+add_colibri_driver(io_fet io_fet/fet.c "Colibri FET" 8 B colibri_fet)
 add_colibri_driver(io_broken io_broken/broken.c "<empty>" 0 ZZZZ)
 add_colibri_driver(io_empty io_empty/empty.c "<empty>" 0 ZZZZ)
