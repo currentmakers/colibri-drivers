@@ -1,0 +1,21 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright CurrentMakers
+ *
+ * One Modbus RTU interface per RS-485 port. No de-gpios: the USARTs drive
+ * DE themselves (de-enable in the board's devicetree).
+ */
+
+&rs485_1 {
+	modbus0: modbus0 {
+		compatible = "zephyr,modbus-serial";
+		status = "okay";
+	};
+};
+
+&rs485_2 {
+	modbus1: modbus1 {
+		compatible = "zephyr,modbus-serial";
+		status = "okay";
+	};
+};

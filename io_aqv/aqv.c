@@ -1,84 +1,146 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ * Copyright CurrentMakers
+ *
+ * Colibri AQV (rev C): 2 analog outputs, 0-10 V.
+ *
+ * Hardware (colibri_aqv rev C netlist, dbd53eb): two MCP4725A0 12-bit DACs on
+ * the slot I2C, supplied and referenced by a REF3040 (4.096 V). Each output is
+ * the DAC voltage / 2 x 5.12 (LM358, 100 Ω + 1 nF inside the loop):
+ *   output 1 = U1, A0 = GND  = 0x60 -> U3B -> terminal b
+ *   output 2 = U2, A0 = 3.3V = 0x61 -> U3A -> terminal d
+ * Full scale is 4.096 V x 2.56 = 10.49 V, 2.56 mV per count, so the nominal
+ * gain is 4096 / 10.486 = 390.6 counts per volt. The LM358 reaches 10 V on a
+ * rev C carrier (13.5 V rail), about 8.9 V worst case on rev B (12 V).
+ *
+ * Calibration (aqv-calibration.h, written by colibri-runtime/tools/calibrate.py
+ * --module io_aqv): per output the DAC address and k in DAC counts per volt;
+ * m is not used (the DAC cannot go below 0, so there is no offset to correct).
+ * A blank or implausible calibration (0xFF bytes) falls back to the nominal
+ * gain and the addresses above.
+ *
+ * The MCP4725's power-on output comes from its own EEPROM, mid-scale (about
+ * 5.2 V at the terminal) from the factory. The driver reads it at start-up and
+ * sets it to 0 V once, so a module that powers up (or browns out) without the
+ * host driving it never sends a valve or damper to half.
+ *
+ * Events: COLIBRI_EVENT_TYPE_OUTPUT with parameter 1..2, the wanted voltage as
+ * f32. Values outside 0..10.49 V are clamped.
+ */
 #include "colibri-sdk/colibri-io.h"
 #include "colibri-sdk/colibri.h"
 #include "aqv-calibration.h"
 
+#define OUTPUTS 2
+#define NOMINAL_K (4096.0f / 10.486f)
+#define DAC_MAX 4095
+/* MCP4725 "write DAC register and EEPROM" command (C2..C0 = 011), PD = 00. */
+#define MCP4725_WRITE_DAC_AND_EEPROM 0x60
+
 static const Host_API_t* host = NULL;
-static calibration_t* calibration;
-static uint8_t buffer[4];
-static uint16_t slot;
-static uint16_t dac_value;
+static uint8_t buffer[5];
+static uint8_t address[OUTPUTS];
+static float gain[OUTPUTS];
+
+static bool plausible_address(uint32_t a)
+{
+    return (a & ~7u) == 0x60; // MCP4725: 0x60-0x67
+}
+
+static bool plausible_gain(float k)
+{
+    // k != k is NaN (a blank EEPROM).
+    return !(k != k) && k > 0.8f * NOMINAL_K && k < 1.2f * NOMINAL_K;
+}
+
+static void write_dac(uint8_t device, uint16_t value)
+{
+    // Fast mode: byte 0 = 0b0000dddd (fast write, normal power), dddd = bits
+    // 11-8, byte 1 = bits 7-0.
+    buffer[0] = (uint8_t)(value >> 8);
+    buffer[1] = (uint8_t)(value & 0xFF);
+    host->i2c_write(device, buffer, 2);
+}
+
+/* Make the DAC's power-on value 0 V, writing its EEPROM only if needed. */
+static void zero_power_on_value(uint8_t device)
+{
+    // A read returns: status, DAC register (2 bytes), EEPROM (2 bytes:
+    // PD1 PD0 x D11-D8, D7-D0).
+    if (host->i2c_read(device, buffer, 5) != 0)
+    {
+        host->log_value("aqv: no DAC at ", device);
+        return;
+    }
+    if (buffer[3] == 0 && buffer[4] == 0)
+    {
+        return;
+    }
+    buffer[0] = MCP4725_WRITE_DAC_AND_EEPROM;
+    buffer[1] = 0;
+    buffer[2] = 0;
+    host->i2c_write(device, buffer, 3);
+}
 
 static void driver_init(uint16_t slot_number, uint8_t* calibration_data)
 {
-    slot = slot_number;
-    calibration = (calibration_t*)calibration_data;
+    const calibration_t* calibration = (const calibration_t*)calibration_data;
+    const uint32_t devices[OUTPUTS] = {calibration->device1, calibration->device2};
+    const float ks[OUTPUTS] = {calibration->k1, calibration->k2};
+    for (uint8_t i = 0; i < OUTPUTS; i++)
+    {
+        address[i] = plausible_address(devices[i]) ? (uint8_t)devices[i] : (uint8_t)(0x60 + i);
+        gain[i] = plausible_gain(ks[i]) ? ks[i] : NOMINAL_K;
+        write_dac(address[i], 0);
+        zero_power_on_value(address[i]);
+    }
 
-    // Subscribe to OUTPUT events for this slot.
-    event_t to = (event_t){.io = true, .type = COLIBRI_EVENT_TYPE_OUTPUT, .parameter = 1, .slot = slot_number};
-    host->subscribe(to);
-    to.parameter = 2;
-    host->subscribe(to);
+    event_t to = (event_t){.io = true, .type = COLIBRI_EVENT_TYPE_OUTPUT, .slot = slot_number};
+    for (uint16_t channel = 1; channel <= OUTPUTS; channel++)
+    {
+        to.parameter = channel;
+        host->subscribe(to);
+    }
 }
 
 static void driver_event(event_t event, int64_t value)
 {
-    switch (event.type)
+    if (event.type != COLIBRI_EVENT_TYPE_OUTPUT || event.parameter < 1 || event.parameter > OUTPUTS)
     {
-    case COLIBRI_EVENT_TYPE_TIME_PERIOD:
-        // do nothing?
-        break;
-    case COLIBRI_EVENT_TYPE_OUTPUT:
-        {
-            // argument `value` is a floating point value to be set: the
-            // event bus only carries an int64_t, so the caller packs the
-            // wanted voltage's raw 32-bit float bit pattern into its low
-            // 4 bytes and we reinterpret them back into a float here
-            // (memcpy instead of a `(float*)&value` cast to avoid a
-            // strict-aliasing violation -- same effect).
-            uint8_t device;
-            float out0_10V;
-            __builtin_memcpy_inline(&out0_10V, &value, sizeof(out0_10V));
-            // k is calibrated directly in DAC counts per volt (no offset
-            // term: the DAC can't go negative, so there's no way to
-            // compensate an opamp bias by shifting output down -- only the
-            // gain is corrected).
-            switch (event.parameter)
-            {
-            case 1: // for Output 1
-                dac_value = (uint16_t)(out0_10V * calibration->k1) & 0xFFF;
-                device = calibration->device1;
-                break;
-            case 2: // for Output 1
-                dac_value = (uint16_t)(out0_10V * calibration->k2) & 0xFFF;
-                device = calibration->device2;
-                break;
-            default:
-                return;
-            }
-            // Fast Mode sends 2 bytes;
-            // byte0 = 0b0000dddd, where top 4 bits are "fast mode, power down mode=normal" and dddd is data bits 8-11
-            // byte1 = data bits 0-7
-            buffer[0] = dac_value >> 8;
-            buffer[1] = dac_value & 0xFF;
-            host->i2c_write(device, buffer, 2);
-            break;
-        }
+        return;
     }
+    // The event bus carries an int64_t: the wanted voltage's float bit
+    // pattern is in its low 4 bytes.
+    float volts;
+    __builtin_memcpy(&volts, &value, sizeof(volts));
+    uint8_t i = (uint8_t)(event.parameter - 1);
+    float counts = volts * gain[i];
+    uint16_t dac;
+    if (!(counts > 0.0f)) // also NaN
+    {
+        dac = 0;
+    }
+    else if (counts >= (float)DAC_MAX)
+    {
+        dac = DAC_MAX;
+    }
+    else
+    {
+        dac = (uint16_t)(counts + 0.5f);
+    }
+    write_dac(address[i], dac);
 }
 
 // The entry point. The linker script places this at the exact start of the binary.
 __attribute__((section(".module_entry")))
 const Driver_Interface_t* driver_load(const Host_API_t* host_api)
 {
-    // Save the API pointer so our functions (like tick) can call the host
     host = host_api;
 
-    // Define the VMT mapping our functions
     static const Driver_Interface_t driver_vmt = {
         .initialize = driver_init,
         .event = driver_event,
     };
 
-    // Return the driver's interface back to the host
     return &driver_vmt;
 }
